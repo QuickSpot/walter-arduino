@@ -48,6 +48,7 @@
  */
 
 #include <Wire.h>
+#include <math.h>
 
 #include "hdc1080.h"
 
@@ -63,9 +64,7 @@ void HDC1080::begin()
 void HDC1080::setResolution(HDC1080_MeasurementResolution humidity,
                             HDC1080_MeasurementResolution temperature)
 {
-  HDC1080_Registers reg;
-  reg.HumidityMeasurementResolution = 0;
-  reg.TemperatureMeasurementResolution = 0;
+  HDC1080_Registers reg = {};
 
   if(temperature == HDC1080_RESOLUTION_11BIT)
     reg.TemperatureMeasurementResolution = 0x01;
@@ -112,7 +111,12 @@ void HDC1080::writeRegister(HDC1080_Registers reg)
 
 void HDC1080::heatUp(uint8_t seconds)
 {
-  HDC1080_Registers reg = readRegister();
+  uint16_t config;
+  if(!readData(HDC1080_CONFIGURATION, config)) {
+    return;
+  }
+  HDC1080_Registers reg;
+  reg.rawData = config >> 8;
   reg.Heater = 1;
   reg.ModeOfAcquisition = 1;
   writeRegister(reg);
@@ -138,7 +142,10 @@ double HDC1080::readT()
 
 double HDC1080::readTemperature()
 {
-  uint16_t rawT = readData(HDC1080_TEMPERATURE);
+  uint16_t rawT;
+  if(!readData(HDC1080_TEMPERATURE, rawT)) {
+    return NAN;
+  }
   return (rawT / pow(2, 16)) * 165.0 - 40.0;
 }
 
@@ -149,7 +156,10 @@ double HDC1080::readH()
 
 double HDC1080::readHumidity()
 {
-  uint16_t rawH = readData(HDC1080_HUMIDITY);
+  uint16_t rawH;
+  if(!readData(HDC1080_HUMIDITY, rawH)) {
+    return NAN;
+  }
   return (rawH / pow(2, 16)) * 100.0;
 }
 
@@ -165,15 +175,35 @@ uint16_t HDC1080::readDeviceId()
 
 uint16_t HDC1080::readData(uint8_t pointer)
 {
+  // Preserve the all-ones result for the integer register and ID getters.
+  uint16_t value;
+  return readData(pointer, value) ? value : 0xFFFF;
+}
+
+bool HDC1080::readData(uint8_t pointer, uint16_t& value)
+{
   Wire.beginTransmission(HDC1080_I2C_ADDRESS);
-  Wire.write(pointer);
-  Wire.endTransmission();
+  const size_t written = Wire.write(pointer);
+  if(Wire.endTransmission() != 0 || written != 1) {
+    return false;
+  }
 
   delay(15);
-  Wire.requestFrom(HDC1080_I2C_ADDRESS, (uint8_t) 2);
+  if(Wire.requestFrom(HDC1080_I2C_ADDRESS, (uint8_t) 2) != 2) {
+    return false;
+  }
 
-  byte msb = Wire.read();
-  byte lsb = Wire.read();
+  const int msb = Wire.read();
+  const int lsb = Wire.read();
+  if(msb < 0 || lsb < 0) {
+    return false;
+  }
 
-  return msb << 8 | lsb;
+  // The two low bits of each measurement must be zero (HDC1080, sections 8.6.1 and 8.6.2).
+  if((pointer == HDC1080_TEMPERATURE || pointer == HDC1080_HUMIDITY) && (lsb & 0x03) != 0) {
+    return false;
+  }
+
+  value = (msb << 8) | lsb;
+  return true;
 }

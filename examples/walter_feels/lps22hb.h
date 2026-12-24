@@ -63,6 +63,8 @@ public:
   int begin();
   void end();
 
+  // Both readings return NaN if uninitialized or on I2C failure.
+  // readPressure also returns NaN if the one-shot conversion times out.
   float readPressure(int units = KILOPASCAL);
   float readTemperature(void);
 

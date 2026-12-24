@@ -115,6 +115,7 @@ public:
   void setResolution(HDC1080_MeasurementResolution humidity,
                      HDC1080_MeasurementResolution temperature);
 
+  // Both measurements and their shortcuts return NaN on failed or malformed reads.
   double readTemperature();
   double readHumidity();
 
@@ -124,6 +125,7 @@ public:
 private:
   uint8_t _address;
   uint16_t readData(uint8_t pointer);
+  bool readData(uint8_t pointer, uint16_t& value);
 };
 
 #endif
