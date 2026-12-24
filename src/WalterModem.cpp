@@ -2360,7 +2360,9 @@ void WalterModem::_processModemRSP(WalterModemCmd* cmd, WalterModemBuffer* buff,
 
     // Process based on format type
     if(isResponse) {
-      if(mode > 0) {
+      /* Mode zero disables unsolicited reports, but a direct query still returns the state. */
+      const bool validState = (ceReg >= 0 && ceReg <= 10) || ceReg == 80;
+      if(mode > 0 || (validState && cmdHasPrefix(cmd, "AT+CEREG?"))) {
         bool attached = ceReg == 5 || ceReg == 1;
         _networkAttached = attached;
         for(size_t i = 0; i < WALTER_MODEM_MAX_PDP_CTXTS; i++) {
