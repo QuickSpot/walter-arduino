@@ -230,6 +230,9 @@ public:
 
   static void set_vin_uvcl_setting(uint8_t code);
 
+  // Alert thresholds use volts (whole pack for VBAT), amperes and degrees Celsius.
+  // Negative battery current means discharge. Values are rounded to the nearest ADC step.
+  // Invalid or reversed ranges are ignored. Enable each alert separately.
   static void set_input_voltage_limit(float hi, float lo);
 
   static void set_system_voltage_limit(float hi, float lo);
@@ -242,8 +245,10 @@ public:
 
   static void set_die_temp_limit(float hi);
 
+  // Total battery series resistance in ohms.
   static void set_bsr_limit(float hi);
 
+  // RNTC / (RNTC + RNTCBIAS) in [0, 1]. The higher ratio is the colder limit.
   static void set_ntc_limit(float hi, float lo);
 
   static void set_qcount(uint16_t qcount);
@@ -353,6 +358,7 @@ private:
 
   static void _clr_bit(unsigned char sub_address, unsigned short new_word);
   static void _set_bit(unsigned char sub_address, unsigned short new_word);
+  static void _set_limits(uint8_t hiReg, uint8_t loReg, float hi, float lo, double step);
 };
 ;
 

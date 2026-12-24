@@ -51,6 +51,7 @@
 #include <esp_log.h>
 #include <Wire.h>
 #include <Arduino.h>
+#include <math.h>
 #include "ltc4015.h"
 
 const char* bat_chem_str[] = { "Li Ion", "LiFePO4", "Lead Acid" };
@@ -84,48 +85,89 @@ void LTC4015::set_vin_uvcl_setting(uint8_t code)
   _write_word(LTC4015_REG_VIN_UVCL_SETTING, (unsigned short) code);
 }
 
+// The alert registers use the signed ADC format (LTC4015 datasheet, p. 55).
+static bool alertCode(double raw, uint16_t& word)
+{
+  const double rounded = round(raw);
+  if(!isfinite(rounded) || rounded < INT16_MIN || rounded > INT16_MAX) {
+    return false;
+  }
+  word = (uint16_t) (int16_t) rounded;
+  return true;
+}
+
+void LTC4015::_set_limits(uint8_t hiReg, uint8_t loReg, float hi, float lo, double step)
+{
+  uint16_t high, low;
+  if(lo < 0 || hi < lo || !alertCode(hi / step, high) || !alertCode(lo / step, low)) {
+    return;
+  }
+  _write_word(loReg, low);
+  _write_word(hiReg, high);
+}
+
 void LTC4015::set_input_voltage_limit(float hi, float lo)
 {
-  _write_word(LTC4015_REG_VIN_LO_ALERT_LIMIT, 0);
-  _write_word(LTC4015_REG_VIN_HI_ALERT_LIMIT, 0);
+  _set_limits(LTC4015_REG_VIN_HI_ALERT_LIMIT, LTC4015_REG_VIN_LO_ALERT_LIMIT, hi, lo, 0.001648);
 }
 
 void LTC4015::set_system_voltage_limit(float hi, float lo)
 {
-  _write_word(LTC4015_REG_VSYS_LO_ALERT_LIMIT, 0);
-  _write_word(LTC4015_REG_VSYS_HI_ALERT_LIMIT, 0);
+  _set_limits(LTC4015_REG_VSYS_HI_ALERT_LIMIT, LTC4015_REG_VSYS_LO_ALERT_LIMIT, hi, lo, 0.001648);
 }
 
 void LTC4015::set_battery_voltage_limit(float hi, float lo)
 {
-  _write_word(LTC4015_REG_VBAT_LO_ALERT_LIMIT, 0);
-  _write_word(LTC4015_REG_VBAT_HI_ALERT_LIMIT, 0);
+  if(_chemistry == INVALID || !_cell_count) {
+    return;
+  }
+  const double cellStep = _chemistry == LEAD_ACID ? 0.000128176 : 0.000192264;
+  _set_limits(LTC4015_REG_VBAT_HI_ALERT_LIMIT, LTC4015_REG_VBAT_LO_ALERT_LIMIT, hi, lo,
+              cellStep * _cell_count);
 }
 
 void LTC4015::set_input_current_limit(float hi)
 {
-  _write_word(LTC4015_REG_IIN_HI_ALERT_LIMIT, 0);
+  uint16_t code;
+  if(_rsnsi && hi >= 0 && alertCode(hi * _rsnsi / 0.00146487, code)) {
+    _write_word(LTC4015_REG_IIN_HI_ALERT_LIMIT, code);
+  }
 }
 
 void LTC4015::set_battery_current_limit(float lo)
 {
-  _write_word(LTC4015_REG_IBAT_LO_ALERT_LIMIT, 0);
+  uint16_t code;
+  if(_rsnsb && alertCode(lo * _rsnsb / 0.00146487, code)) {
+    _write_word(LTC4015_REG_IBAT_LO_ALERT_LIMIT, code);
+  }
 }
 
 void LTC4015::set_die_temp_limit(float hi)
 {
-  _write_word(LTC4015_REG_DIE_TEMP_HI_ALERT_LIMIT, 0);
+  uint16_t code;
+  if(alertCode(hi * 45.6 + 12010, code)) {
+    _write_word(LTC4015_REG_DIE_TEMP_HI_ALERT_LIMIT, code);
+  }
 }
 
 void LTC4015::set_bsr_limit(float hi)
 {
-  _write_word(LTC4015_REG_BSR_HI_ALERT_LIMIT, 0);
+  if(_chemistry == INVALID || !_cell_count || !_rsnsb || hi < 0) {
+    return;
+  }
+  const double scale = _chemistry == LEAD_ACID ? 750.0 : 500.0;
+  uint16_t code;
+  if(alertCode(hi * scale * 1000.0 / (_rsnsb * _cell_count), code)) {
+    _write_word(LTC4015_REG_BSR_HI_ALERT_LIMIT, code);
+  }
 }
 
 void LTC4015::set_ntc_limit(float hi, float lo)
 {
-  _write_word(LTC4015_REG_NTC_RATIO_HI_ALERT_LIMIT, 0);
-  _write_word(LTC4015_REG_NTC_RATIO_LO_ALERT_LIMIT, 0);
+  if(hi <= 1.0f) {
+    _set_limits(LTC4015_REG_NTC_RATIO_HI_ALERT_LIMIT, LTC4015_REG_NTC_RATIO_LO_ALERT_LIMIT,
+                hi, lo, 1.0 / 21845);
+  }
 }
 
 void LTC4015::set_qcount(uint16_t qcount_val)
@@ -253,15 +295,19 @@ void LTC4015::dis_bsr_hi_alert()
 }
 void LTC4015::en_ntc_ratio_hi_alert()
 {
+  _set_bit(LTC4015_REG_EN_LIMIT_ALERTS, ntc_ratio_hi);
 }
 void LTC4015::dis_ntc_ratio_hi_alert()
 {
+  _clr_bit(LTC4015_REG_EN_LIMIT_ALERTS, ntc_ratio_hi);
 }
 void LTC4015::en_ntc_ratio_lo_alert()
 {
+  _set_bit(LTC4015_REG_EN_LIMIT_ALERTS, ntc_ratio_lo);
 }
 void LTC4015::dis_ntc_ratio_lo_alert()
 {
+  _clr_bit(LTC4015_REG_EN_LIMIT_ALERTS, ntc_ratio_lo);
 }
 void LTC4015::enable_limit_alerts(unsigned short alert)
 {
