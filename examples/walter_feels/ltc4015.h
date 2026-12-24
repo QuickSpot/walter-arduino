@@ -308,6 +308,10 @@ public:
 
   static void config(unsigned short setting);
 
+  /** Set the input limit in amperes, rounded down to a supported step.
+   *  Ignore requests outside the range of IIN_LIMIT_SETTING (0x15).
+   *  Use set_charge_current() for the battery charge target.
+   */
   static void set_input_current_max(float current);
 
   static void set_input_voltage_min(float voltage);

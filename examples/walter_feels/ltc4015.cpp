@@ -349,11 +349,12 @@ void LTC4015::config(unsigned short setting)
 
 void LTC4015::set_input_current_max(float current)
 {
-  unsigned short iin = (unsigned short) ((2 * current * _rsnsi) - 1);
-  if(iin > 63) {
+  // IIN_LIMIT_SETTING is in steps of 500 uV / RSNSI (in milliohms), offset by one.
+  const float steps = 2.0f * current * _rsnsi;
+  if(!(steps >= 1.0f && steps <= 64.0f)) {
     return;
   }
-  _write_word(LTC4015_REG_ICHARGE_TARGET, iin);
+  _write_word(LTC4015_REG_IIN_LIMIT_SETTING, (uint16_t) steps - 1);
 }
 
 void LTC4015::set_input_voltage_min(float voltage)
