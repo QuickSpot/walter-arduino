@@ -4,8 +4,14 @@
 
 Walter Feels is an open source carrier board reference design for the Walter
 module. This example is a demonstration that reads out the internal power
-management and sensors. The data is than transmitted to the demo
-[server](http://walterdemo.quickspot.io/) as fast as possible.
+management and sensors. The data is then transmitted to the demo
+[server](http://walterdemo.quickspot.io/).
+
+The HDC1080 and LPS22HB measurement functions return `NaN` on a failed read.
+The example checks each required measurement with `isfinite()` before packing
+it into the fixed-size packet. If temperature, humidity or pressure is missing,
+the example prints a warning over serial, skips the packet and tries again
+after its normal five-minute sleep.
 
 ## Required hardware
 

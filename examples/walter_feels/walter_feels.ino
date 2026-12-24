@@ -62,6 +62,7 @@
 #include "ltc4015.h"
 #include "scd30.h"
 #include <Wire.h>
+#include <math.h>
 
 #define CO2_EN_PIN 13
 #define CO2_SDA_PIN 12
@@ -690,6 +691,14 @@ void setup_charger()
   ltc4015.enable_coulomb_counter();
 }
 
+static void sleepUntilNextSample()
+{
+  WalterFeels::prepareDeepSleep();
+  Serial.printf("Going to deep sleep for %u seconds\r\n", (unsigned) SLEEP_DURATION);
+  Serial.flush();
+  modem.sleep(SLEEP_DURATION);
+}
+
 void setup()
 {
   Serial.begin(115200);
@@ -728,6 +737,7 @@ void setup()
   // Initialize I2C with same pins and frequency
   if(!Wire.begin(WFEELS_PIN_I2C_SDA, WFEELS_PIN_I2C_SCL, 100000)) {
     Serial.println("MAIN: I2C config failed");
+    sleepUntilNextSample();
     return;
   }
 
@@ -816,10 +826,23 @@ void setup()
 
   float temp = hdc1080.readTemperature();
   float hum = hdc1080.readHumidity();
+  // The fixed-size demo packet has no encoding for missing measurements.
+  if(!isfinite(temp) || !isfinite(hum)) {
+    Serial.println("HDC1080 read failed, skipping this sample");
+    sleepUntilNextSample();
+    return;
+  }
+
   float pressure = lps22hb.readPressure();
+  if(!isfinite(pressure)) {
+    Serial.println("LPS22HB read failed, skipping this sample");
+    sleepUntilNextSample();
+    return;
+  }
+
   uint16_t co2ppm = co2_sensor_installed ? scd30.getCO2() : 0;
 
-  Serial.printf("Sensor data, temp: %.02fC, hum: %.02f%%, press: %.02fhPa, co2: %d\r\n", temp, hum,
+  Serial.printf("Sensor data, temp: %.02fC, hum: %.02f%%, press: %.02fkPa, co2: %d\r\n", temp, hum,
                 pressure, co2ppm);
 
   uint16_t chargeStatus = ltc4015.read_word(LTC4015_REG_CHARGE_STATUS);
@@ -860,7 +883,7 @@ void setup()
   }
 
   /* Construct Walter Feels packet and transmit */
-  uint16_t rawTemperature = temp * 100;
+  uint16_t rawTemperature = (int16_t) (temp * 100);
   uint16_t rawHumidity = hum * 100;
   uint16_t rawPressure = pressure * 100;
   float batteryCharge = (float) chargeCount * 100 / 65535;
@@ -936,11 +959,7 @@ void setup()
     return;
   }
 
-  WalterFeels::prepareDeepSleep();
-
-  Serial.println("I'm tired, I'm going to deep sleep now for 300 seconds");
-  Serial.flush();
-  modem.sleep(SLEEP_DURATION);
+  sleepUntilNextSample();
 }
 
 void loop()
