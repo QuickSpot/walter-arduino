@@ -3996,12 +3996,10 @@ void WalterModem::_processModemRSP(WalterModemCmd* cmd, WalterModemBuffer* buff,
 #pragma region RSP_PROC_FINISH
 after_processing_logic:
 
-  /**
-   * If the message contains an expected response, or if an error occurred, finish the command
-   * processing.
-   */
-  if((cmd != NULL && cmd->atRsp != NULL && memcmp(cmd->atRsp, buff->data, cmd->atRspLen) == 0) ||
-     result != WALTER_MODEM_STATE_OK) {
+  /* A late error can arrive after the command has timed out. */
+  if(cmd != NULL && ((cmd->atRsp != NULL && cmd->atRspLen <= buff->size &&
+                      memcmp(cmd->atRsp, buff->data, cmd->atRspLen) == 0) ||
+                     result != WALTER_MODEM_STATE_OK)) {
     _finishModemCMD(cmd, result);
     buff->free = true;
     return;
