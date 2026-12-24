@@ -51,17 +51,18 @@
 #include <esp_log.h>
 #include <Wire.h>
 #include <Arduino.h>
+#include <math.h>
 #include "ltc4015.h"
 
 const char* bat_chem_str[] = { "Li Ion", "LiFePO4", "Lead Acid" };
 
 static const char* _logtag = "[LTC4015]";
+static constexpr uint8_t address = WFEELS_ADDR_LTC4015 >> 1;
 
 void LTC4015::initialize(unsigned char _Rsnsi, unsigned char _Rsnsb)
 {
   _rsnsi = _Rsnsi;
   _rsnsb = _Rsnsb;
-  _is_programmable = false;
   suspend_charging();
   printinfo();
 }
@@ -69,14 +70,26 @@ void LTC4015::initialize(unsigned char _Rsnsi, unsigned char _Rsnsb)
 void LTC4015::printinfo()
 {
   get_battery_info();
+  if(_chemistry == INVALID) {
+    ESP_LOGE(_logtag, "Cannot determine battery configuration");
+    return;
+  }
   ESP_LOGI(_logtag, "Battery : %s", bat_chem_str[_chemistry]);
   ESP_LOGI(_logtag, "Cells : %u", _cell_count);
 
-  int vcharge = read_word(LTC4015_REG_VCHARGE_SETTING);
-  ESP_LOGI(_logtag, "Charge voltage target : %.2fV\n", ((float) vcharge / 80) + 3.4125);
-
-  int icharge = read_word(LTC4015_REG_ICHARGE_TARGET);
-  ESP_LOGI(_logtag, "Charge current target : %.2fA\n", ((float) icharge + 1) * 1.0 / _rsnsb);
+  uint16_t setting;
+  if(_is_programmable && try_read_word(LTC4015_REG_VCHARGE_SETTING, setting)) {
+    float voltage;
+    if(_chemistry == LEAD_ACID) {
+      voltage = 2.0f + (setting & 63) / 105.0f;
+    } else {
+      voltage = (_chemistry == LI_ION ? 3.8125f : 3.4125f) + (setting & 31) / 80.0f;
+    }
+    ESP_LOGI(_logtag, "Charge voltage setting per cell : %.2fV", voltage);
+  }
+  if(_rsnsb && try_read_word(LTC4015_REG_ICHARGE_TARGET, setting)) {
+    ESP_LOGI(_logtag, "Charge current setting : %.2fA", ((setting & 31) + 1.0f) / _rsnsb);
+  }
 }
 
 void LTC4015::set_vin_uvcl_setting(uint8_t code)
@@ -371,33 +384,24 @@ void LTC4015::set_charge_current(float current)
 
 void LTC4015::set_charge_voltage(float voltage)
 {
-  float v_cell;
-
-  v_cell = (voltage / _cell_count);
-  if(_chemistry == LI_ION) {
-    v_cell -= 3.8125;
-    _vcharge = (unsigned char) (v_cell * 80);
-    if(_vcharge > 31) {
-      return;
-    }
+  get_battery_info();
+  if(_chemistry == INVALID) {
+    return;
   }
-
-  else if(_chemistry == LIFEPO4) {
-    v_cell -= 3.4125;
-    _vcharge = (unsigned char) (v_cell * 80);
-    if(_vcharge > 31) {
-      return;
-    }
-  }
-
-  else if(_chemistry == LEAD_ACID) {
+  float v_cell = voltage / _cell_count;
+  double code;
+  if(_chemistry == LEAD_ACID) {
     v_cell -= 2.0;
-    _vcharge = (unsigned char) (v_cell * 105.0);
-    if(_vcharge > 63) {
-      return;
-    }
+    code = v_cell * 105.0;
+  } else {
+    v_cell -= _chemistry == LI_ION ? 3.8125 : 3.4125;
+    code = v_cell * 80;
   }
-  _write_word(LTC4015_REG_VCHARGE_SETTING, _vcharge);
+  // Preserve the existing truncation at register boundaries, e.g. 3.4125 V for LiFePO4.
+  code = trunc(code);
+  if(isfinite(code) && code >= 0 && code < (_chemistry == LEAD_ACID ? 64 : 32)) {
+    _write_word(LTC4015_REG_VCHARGE_SETTING, (uint16_t) code);
+  }
 }
 
 void LTC4015::arm_ship_mode()
@@ -418,9 +422,16 @@ void LTC4015::charger_limit_alert()
 
 void LTC4015::get_battery_info()
 {
-  unsigned short tmp = read_word(LTC4015_REG_CHEM_CELLS);
+  // Discard any earlier configuration before querying the device.
+  _chemistry = INVALID;
+  _cell_count = 0;
+  _is_programmable = false;
+  uint16_t tmp, status;
+  if(!try_read_word(LTC4015_REG_CHEM_CELLS, tmp) || !try_read_word(LTC4015_REG_SYSTEM_STATUS, status) ||
+     (status & cell_count_error) || !(tmp & 0x0F)) {
+    return;
+  }
   unsigned char t_chem = (tmp >> chem) & 0x0F;
-  _cell_count = tmp & 0x0F;
   if(t_chem < 4) {
     _chemistry = LI_ION;
   } else if(t_chem < 7) {
@@ -428,83 +439,114 @@ void LTC4015::get_battery_info()
   } else if(t_chem < 9) {
     _chemistry = LEAD_ACID;
   } else {
-    _chemistry = INVALID;
+    return;
   }
-  if((t_chem == 0) || (t_chem == 4) || (t_chem == 8)) {
-    _is_programmable = true;
-  }
+  _cell_count = tmp & 0x0F;
+  _is_programmable = t_chem == 0 || t_chem == 4 || t_chem == 8;
+}
+
+float LTC4015::_read_adc(uint8_t sub_address)
+{
+  uint16_t raw;
+  return try_read_word(sub_address, raw) ? (int16_t) raw : NAN;
 }
 
 float LTC4015::get_input_voltage()
 {
-  return (float) ((signed short) read_word(LTC4015_REG_VIN) * 0.001648);
+  return _read_adc(LTC4015_REG_VIN) * 0.001648;
 }
 
 float LTC4015::get_input_current()
 {
-  return (float) ((signed short) read_word(LTC4015_REG_IIN) * 0.00146487 / _rsnsi);
+  return _rsnsi ? _read_adc(LTC4015_REG_IIN) * 0.00146487 / _rsnsi : NAN;
 }
 
 float LTC4015::get_system_voltage()
 {
-  return (float) ((signed short) read_word(LTC4015_REG_VSYS) * 0.001648);
+  return _read_adc(LTC4015_REG_VSYS) * 0.001648;
 }
 
 float LTC4015::get_battery_voltage()
 {
-  short v_bat_cell = read_word(LTC4015_REG_VBAT);
-  float v_bat = 0.0;
-  if(_chemistry == LEAD_ACID) {
-    v_bat = v_bat_cell * 0.000128176;
-  } else if(_chemistry != INVALID) {
-    v_bat = v_bat_cell * 0.0001922;
-  } else {
+  if(_chemistry == INVALID) {
+    get_battery_info();
+    if(_chemistry == INVALID) {
+      return NAN;
+    }
   }
-  return (v_bat * _cell_count);
+  float v_bat = _read_adc(LTC4015_REG_VBAT) * (_chemistry == LEAD_ACID ? 0.000128176 : 0.0001922);
+  return v_bat * _cell_count;
 }
 
 float LTC4015::get_charge_current()
 {
-  return (float) ((signed short) read_word(LTC4015_REG_IBAT) * 0.00146487 / _rsnsb);
+  return _rsnsb ? _read_adc(LTC4015_REG_IBAT) * 0.00146487 / _rsnsb : NAN;
 }
 
 float LTC4015::get_die_temp()
 {
-  short rawdie = read_word(LTC4015_REG_DIE_TEMP);
-  return (float) ((rawdie - 12010) / 45.6);
+  return (_read_adc(LTC4015_REG_DIE_TEMP) - 12010) / 45.6;
 }
 
-void LTC4015::_write_word(unsigned char sub_address, unsigned short word)
+bool LTC4015::_write_word(uint8_t sub_address, uint16_t word)
 {
-  Wire.beginTransmission(WFEELS_ADDR_LTC4015 >> 1);
-  Wire.write(sub_address);
-  Wire.write(word & 0xFF);
-  Wire.write((word >> 8) & 0xFF);
-  Wire.endTransmission();
+  Wire.beginTransmission(address);
+  if(Wire.write(sub_address) != 1 || Wire.write((uint8_t) word) != 1 ||
+     Wire.write((uint8_t) (word >> 8)) != 1) {
+    // ESP32 Wire flush() discards queued bytes. Release the lock without sending a partial word.
+    Wire.flush();
+    Wire.endTransmission();
+    ESP_LOGE(_logtag, "Could not queue register 0x%02X", sub_address);
+    return false;
+  }
+  if(Wire.endTransmission() != 0) {
+    ESP_LOGE(_logtag, "Could not write register 0x%02X", sub_address);
+    return false;
+  }
+  return true;
+}
+
+bool LTC4015::try_read_word(uint8_t sub_address, uint16_t& word)
+{
+  Wire.beginTransmission(address);
+  if(Wire.write(sub_address) != 1) {
+    Wire.endTransmission();
+    ESP_LOGE(_logtag, "Could not queue register 0x%02X", sub_address);
+    return false;
+  }
+  if(Wire.endTransmission(false) != 0 || Wire.requestFrom(address, (size_t) 2) != 2 ||
+     Wire.available() != 2) {
+    ESP_LOGE(_logtag, "Could not read register 0x%02X", sub_address);
+    return false;
+  }
+  int lo = Wire.read();
+  int hi = Wire.read();
+  if(lo < 0 || hi < 0) {
+    ESP_LOGE(_logtag, "Incomplete read of register 0x%02X", sub_address);
+    return false;
+  }
+  word = (uint16_t) lo | ((uint16_t) hi << 8);
+  return true;
 }
 
 unsigned short LTC4015::read_word(unsigned char sub_address)
 {
-  unsigned short word = 0;
-  Wire.beginTransmission(WFEELS_ADDR_LTC4015 >> 1);
-  Wire.write(sub_address);
-  Wire.endTransmission();
-
-  Wire.requestFrom(WFEELS_ADDR_LTC4015 >> 1, 2);
-  word = (Wire.read() | (Wire.read() << 8));
-  return word;
+  uint16_t word;
+  return try_read_word(sub_address, word) ? word : UINT16_MAX;
 }
 
 void LTC4015::_clr_bit(unsigned char sub_address, unsigned short new_word)
 {
-  unsigned short old_word = read_word(sub_address);
-  old_word &= ~new_word;
-  _write_word(sub_address, old_word);
+  uint16_t old_word;
+  if(try_read_word(sub_address, old_word)) {
+    _write_word(sub_address, old_word & ~new_word);
+  }
 }
 
 void LTC4015::_set_bit(unsigned char sub_address, unsigned short new_word)
 {
-  unsigned short old_word = read_word(sub_address);
-  old_word |= new_word;
-  _write_word(sub_address, old_word);
+  uint16_t old_word;
+  if(try_read_word(sub_address, old_word)) {
+    _write_word(sub_address, old_word | new_word);
+  }
 }
