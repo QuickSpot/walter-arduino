@@ -91,7 +91,6 @@ void WalterFeels::_init()
   gpio_hold_dis((gpio_num_t) WFEELS_PIN_CO2_SCL);
 
   /* Configure IO pins */
-  // gpio_set_direction((gpio_num_t)WFEELS_PIN_PWR_3V3_EN, GPIO_MODE_OUTPUT);
   gpio_set_direction((gpio_num_t) WFEELS_PIN_PWR_12V_EN, GPIO_MODE_OUTPUT);
   gpio_set_direction((gpio_num_t) WFEELS_PIN_I2C_BUS_PWR_EN, GPIO_MODE_OUTPUT);
   gpio_set_direction((gpio_num_t) WFEELS_PIN_CAN_EN, GPIO_MODE_OUTPUT);
@@ -143,6 +142,7 @@ void WalterFeels::_init()
 
   /* Disable all peripherals */
   gpio_set_level((gpio_num_t) WFEELS_PIN_PWR_3V3_EN, 1);
+  gpio_set_direction((gpio_num_t) WFEELS_PIN_PWR_3V3_EN, GPIO_MODE_OUTPUT);
   gpio_set_level((gpio_num_t) WFEELS_PIN_PWR_12V_EN, 0);
   gpio_set_level((gpio_num_t) WFEELS_PIN_I2C_BUS_PWR_EN, 0);
   gpio_set_level((gpio_num_t) WFEELS_PIN_CAN_EN, 1);
@@ -154,16 +154,24 @@ void WalterFeels::_init()
   gpio_set_level((gpio_num_t) WFEELS_PIN_RS485_RX_EN, 1);
   gpio_set_level((gpio_num_t) WFEELS_PIN_CO2_EN, 1);
 
+  ESP_LOGI("Feels", "Walter Feels initialized");
+  vTaskDelay(pdMS_TO_TICKS(5000));
+  _initialized = true;
+}
+
+static bool configure3v3Pwm()
+{
   ledc_timer_config_t ledc_timer = {
     .speed_mode = LEDC_LOW_SPEED_MODE,
     .duty_resolution = PWM_RESOLUTION,
     .timer_num = PWM_TIMER,
     .freq_hz = PWM_FREQUENCY,
     .clk_cfg = LEDC_AUTO_CLK,
-    .deconfigure = false,
   };
 
-  ledc_timer_config(&ledc_timer);
+  if(ledc_timer_config(&ledc_timer) != ESP_OK) {
+    return false;
+  }
 
   ledc_channel_config_t ledc_channel = { .gpio_num = (gpio_num_t) WFEELS_PIN_PWR_3V3_EN,
                                          .speed_mode = LEDC_LOW_SPEED_MODE,
@@ -174,52 +182,62 @@ void WalterFeels::_init()
                                          .hpoint = 0,
                                          // .sleep_mode = LEDC_SLEEP_MODE_KEEP_ALIVE,
                                          .flags = { .output_invert = 1 } };
-  ledc_channel_config(&ledc_channel);
-  ledc_fade_func_install(0);
-
-  ESP_LOGI("Feels", "Walter Feels initialized");
-  vTaskDelay(pdMS_TO_TICKS(5000));
-  _initialized = true;
+  return ledc_channel_config(&ledc_channel) == ESP_OK;
 }
 
-bool WalterFeels::_softStart(uint32_t start_duty, uint32_t target_duty, int fade_time_ms)
+static bool softStart3v3()
 {
-  ledc_mode_t speed_mode = LEDC_LOW_SPEED_MODE;
-
-  uint32_t max_duty = (1 << PWM_RESOLUTION) - 1;
-
-  if((target_duty == max_duty) && (max_duty != 1)) {
-    target_duty = max_duty + 1;
-  } else if((start_duty == max_duty) && (max_duty != 1)) {
-    start_duty = max_duty + 1;
+  // Ramp over approximately 100 ms. Check each update after it has had time to
+  // take effect, without waiting indefinitely for a fade or a duty readback.
+  const uint32_t fullDuty = 1U << PWM_RESOLUTION;
+  for(uint32_t duty = 1; duty <= fullDuty; ++duty) {
+    if(ledc_set_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL, duty) != ESP_OK ||
+       ledc_update_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL) != ESP_OK) {
+      return false;
+    }
+    delay(3);
+    if(ledc_get_duty(LEDC_LOW_SPEED_MODE, PWM_CHANNEL) != duty) {
+      return false;
+    }
   }
-
-  if(ledc_set_duty_and_update(speed_mode, PWM_CHANNEL, start_duty, 0) != ESP_OK) {
-    return false;
-  }
-
-  while(ledc_get_duty(speed_mode, PWM_CHANNEL) != start_duty)
-    ;
-
-  if(ledc_set_fade_time_and_start(speed_mode, PWM_CHANNEL, target_duty, fade_time_ms,
-                                  LEDC_FADE_NO_WAIT) != ESP_OK) {
-    return false;
-  }
-
   return true;
+}
+
+static bool switch3v3(bool on)
+{
+  static bool enabled = false;
+  if(on == enabled) {
+    return true;
+  }
+
+  if(on) {
+    if(!configure3v3Pwm()) {
+      ESP_LOGE("Feels", "Failed to configure the 3.3V supply PWM");
+      return false;
+    }
+    if(softStart3v3()) {
+      enabled = true;
+      return true;
+    }
+    ESP_LOGE("Feels", "Failed to start the 3.3V supply");
+  }
+
+  // The output is inverted, so an idle level of zero disables the rail.
+  // Stop a failed ramp too, leaving the next enable free to retry.
+  if(ledc_stop(LEDC_LOW_SPEED_MODE, PWM_CHANNEL, 0) != ESP_OK) {
+    ESP_LOGE("Feels", "Failed to stop PWM, disabling the 3.3V supply via GPIO");
+    gpio_reset_pin((gpio_num_t) WFEELS_PIN_PWR_3V3_EN);
+    gpio_set_level((gpio_num_t) WFEELS_PIN_PWR_3V3_EN, 1);
+    gpio_set_direction((gpio_num_t) WFEELS_PIN_PWR_3V3_EN, GPIO_MODE_OUTPUT);
+  }
+  enabled = false;
+  return !on;
 }
 
 void WalterFeels::set3v3(bool on)
 {
   _init();
-
-  if(on) {
-    _softStart(0, 31, 100);
-
-  } else {
-    ledc_set_duty_and_update(LEDC_LOW_SPEED_MODE, PWM_CHANNEL, 0, 0);
-    // gpio_set_level((gpio_num_t)WFEELS_PIN_PWR_3V3_EN, 0);
-  }
+  switch3v3(on);
 }
 
 void WalterFeels::set12v(bool on)
@@ -250,6 +268,10 @@ void WalterFeels::setSerialMode(WalterFeelsSerialMode mode)
 {
   _init();
 
+  if(mode != WFEELS_SERIAL_OFF && !switch3v3(true)) {
+    mode = WFEELS_SERIAL_OFF;
+  }
+
   switch(mode) {
   case WFEELS_SERIAL_OFF:
     gpio_set_level((gpio_num_t) WFEELS_PIN_SDI12_TX_EN, 0);
@@ -261,7 +283,6 @@ void WalterFeels::setSerialMode(WalterFeelsSerialMode mode)
     break;
 
   case WFEELS_SERIAL_RS232:
-    set3v3(true);
     gpio_set_level((gpio_num_t) WFEELS_PIN_SDI12_TX_EN, 0);
     gpio_set_level((gpio_num_t) WFEELS_PIN_SDI12_RX_EN, 0);
     gpio_set_level((gpio_num_t) WFEELS_PIN_RS485_TX_EN, 0);
@@ -272,7 +293,6 @@ void WalterFeels::setSerialMode(WalterFeelsSerialMode mode)
     break;
 
   case WFEELS_SERIAL_RS485_TX:
-    set3v3(true);
     gpio_set_level((gpio_num_t) WFEELS_PIN_SDI12_TX_EN, 0);
     gpio_set_level((gpio_num_t) WFEELS_PIN_SDI12_RX_EN, 0);
     gpio_set_level((gpio_num_t) WFEELS_PIN_RS232_TX_EN, 0);
@@ -283,7 +303,6 @@ void WalterFeels::setSerialMode(WalterFeelsSerialMode mode)
     break;
 
   case WFEELS_SERIAL_RS485_RX:
-    set3v3(true);
     gpio_set_level((gpio_num_t) WFEELS_PIN_SDI12_TX_EN, 0);
     gpio_set_level((gpio_num_t) WFEELS_PIN_SDI12_RX_EN, 0);
     gpio_set_level((gpio_num_t) WFEELS_PIN_RS232_TX_EN, 0);
@@ -294,7 +313,6 @@ void WalterFeels::setSerialMode(WalterFeelsSerialMode mode)
     break;
 
   case WFEELS_SERIAL_SDI12_TX:
-    set3v3(true);
     gpio_set_level((gpio_num_t) WFEELS_PIN_RS232_TX_EN, 0);
     gpio_set_level((gpio_num_t) WFEELS_PIN_RS232_RX_EN, 1);
     gpio_set_level((gpio_num_t) WFEELS_PIN_RS485_TX_EN, 0);
@@ -305,7 +323,6 @@ void WalterFeels::setSerialMode(WalterFeelsSerialMode mode)
     break;
 
   case WFEELS_SERIAL_SDI12_RX:
-    set3v3(true);
     gpio_set_level((gpio_num_t) WFEELS_PIN_RS232_TX_EN, 0);
     gpio_set_level((gpio_num_t) WFEELS_PIN_RS232_RX_EN, 1);
     gpio_set_level((gpio_num_t) WFEELS_PIN_RS485_TX_EN, 0);
