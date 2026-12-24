@@ -63,10 +63,6 @@
 #include "scd30.h"
 #include <Wire.h>
 
-#define CO2_EN_PIN 13
-#define CO2_SDA_PIN 12
-#define CO2_SCL_PIN 11
-
 /**
  * @brief The Socket profile to use (1..6)
  *
@@ -731,19 +727,27 @@ void setup()
     return;
   }
 
-  Wire1.begin(CO2_SDA_PIN, CO2_SCL_PIN);
-  Serial.println("Waiting for CO2 sensor to boot");
-  delay(100);
-
-  bool co2_sensor_installed = scd30.begin(Wire1);
-  for(int i = 0; i < 10 && !co2_sensor_installed; ++i) {
-    delay(500);
+  // The optional CO2 connector has its own switched supply and I2C bus.
+  bool co2_sensor_installed = false;
+  WalterFeels::setCo2(true);
+  if(Wire1.begin(WFEELS_PIN_CO2_SDA, WFEELS_PIN_CO2_SCL, 100000)) {
+    Serial.println("Waiting for CO2 sensor to boot");
+    delay(100);
     co2_sensor_installed = scd30.begin(Wire1);
+    for(int i = 0; i < 10 && !co2_sensor_installed; ++i) {
+      delay(500);
+      co2_sensor_installed = scd30.begin(Wire1);
+    }
+    if(!co2_sensor_installed) {
+      Wire1.end();
+    }
+  } else {
+    Serial.println("Warning: CO2 I2C config failed");
   }
 
   if(!co2_sensor_installed) {
-    digitalWrite(CO2_EN_PIN, HIGH);
-    Serial.println("Warning: No CO2 sensor is installed");
+    WalterFeels::setCo2(false);
+    Serial.println("Continuing without CO2 measurements");
   } else {
     Serial.println("Sensirion SCD30 CO2 sensor is installed");
   }

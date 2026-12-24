@@ -18,6 +18,10 @@ To run this example you will need the following items:
 - USB-C cable to flash Walter
 - A power supply or battery to power Walter Feels
 
+For optional CO₂ measurements, connect a Sensirion SCD30 to the CO₂ connector
+on Walter Feels. If the sensor is unavailable, the example switches off that
+connector's power and sends zero in the CO₂ field.
+
 **Important: never connect the power and the USB-C cable at the same time. This
 would lead to both power supplies to be connected. For development you can power
 Walter Feels via the USB-C on Walter or use a USB-C cable with a cut +5V lead.**
