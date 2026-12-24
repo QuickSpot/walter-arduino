@@ -40,3 +40,15 @@ included in the Walter development kit.
 You should now be able to see your Walter Feels pop up on the
 [Walter Demo](http://walterdemo.quickspot.io/) website. Walter identifies itself
 to the demo server using his MAC address.
+
+## Recovery during sampling
+
+After the modem accepts a request, the example allows 30 seconds for LTE
+detach, two minutes per assistance update and five minutes per GNSS fix.
+A missing assistance event allows an unassisted fix. A missing fix event
+triggers a cancellation request before the example reconnects to upload the
+sensor readings. The 51-byte packet uses zeroes for unavailable position or
+serving cell fields.
+
+If socket configuration, disabling TLS or dialing fails, the example sleeps
+for the normal five minutes before starting a new sample.
