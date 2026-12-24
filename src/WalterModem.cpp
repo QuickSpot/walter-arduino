@@ -2040,8 +2040,7 @@ void WalterModem::_eventProcessingTask(void* args)
 {
   WalterModemEvent qItem;
   while(true) {
-    vTaskDelay(pdMS_TO_TICKS(10));
-    if(xQueueReceive(_eventQueue.handle, &qItem, 0) == pdTRUE) {
+    if(xQueueReceive(_eventQueue.handle, &qItem, portMAX_DELAY) == pdTRUE) {
 
       /* Small delay to allow rsp processor to complete */
       vTaskDelay(pdMS_TO_TICKS(10));
