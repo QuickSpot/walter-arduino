@@ -5482,12 +5482,13 @@ public:
   /**
    * @brief Get the network registration state.
    *
-   * This function returns the current network registration state. This is buffered by the
-   * library and thus instantly available.
+   * Queries the modem with AT+CEREG? even when unsolicited reports are disabled. If the
+   * query receives no registration state, the last known state is returned.
    *
    * @param timeout_ms Milliseconds to wait for the modem's reply, per attempt.
    *
-   * @return The current modem registration state.
+   * @return The last known registration state, or WALTER_MODEM_NETWORK_REG_NOT_SEARCHING if
+   * the query could not be queued.
    */
   static WalterModemNetworkRegState
   getNetworkRegState(uint32_t timeout_ms = WALTER_MODEM_CMD_DEFAULT_TIMEOUT_MS);
