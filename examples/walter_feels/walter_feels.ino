@@ -52,6 +52,7 @@
  */
 
 #include <HardwareSerial.h>
+#include <atomic>
 #include "WalterFeels.h"
 #include <WalterModem.h>
 #include "esp_sleep.h"
@@ -108,6 +109,11 @@
  */
 #define MAX_GNSS_CONFIDENCE 100.0
 
+/* These waits start after the modem accepts the command. */
+const uint32_t LTE_DETACH_TIMEOUT_MS = 30000;
+const uint32_t GNSS_ASSISTANCE_TIMEOUT_MS = 120000;
+const uint32_t GNSS_FIX_TIMEOUT_MS = 300000;
+
 /**
  * @brief The modem instance.
  */
@@ -116,12 +122,12 @@ WalterModem modem;
 /**
  * @brief Flag used to signal when a fix is received.
  */
-volatile bool gnss_fix_received = false;
+std::atomic<bool> gnss_fix_received { false };
 
 /**
- * @brief Flag used to signal when an assistance update event is received.
+ * @brief Only the requested assistance type can complete its wait.
  */
-bool assistance_update_received = false;
+std::atomic<bool> assistance_update_received[WALTER_MODEM_GNSS_ASSISTANCE_TYPE_COUNT] = {};
 
 /**
  * @brief The last received GNSS fix.
@@ -219,9 +225,8 @@ bool waitForNetwork(int timeout_sec = 300)
 /**
  * @brief Disconnect from the LTE network.
  *
- * This function will disconnect the modem from the LTE network and block until
- * the network is actually disconnected. After the network is disconnected the
- * GNSS subsystem can be used.
+ * Switch to minimum functionality and wait for LTE detach before using GNSS.
+ * Give up if the modem keeps reporting an active registration.
  *
  * @return true on success, false on error.
  */
@@ -235,11 +240,14 @@ bool lteDisconnect()
     return false;
   }
 
-  /* Wait for the network to become available */
-  WalterModemNetworkRegState regState = modem.getNetworkRegState();
-  while(regState != WALTER_MODEM_NETWORK_REG_NOT_SEARCHING) {
+  /* Wait for detach before using GNSS. */
+  const uint32_t start = millis();
+  while(modem.getNetworkRegState() != WALTER_MODEM_NETWORK_REG_NOT_SEARCHING) {
+    if(millis() - start >= LTE_DETACH_TIMEOUT_MS) {
+      Serial.println("Timed out waiting for LTE detach");
+      return false;
+    }
     delay(100);
-    regState = modem.getNetworkRegState();
   }
 
   Serial.println("Disconnected from the network");
@@ -428,7 +436,9 @@ void myGNSSEventHandler(WMGNSSEventType type, const WMGNSSEventData* data, void*
       Serial.println("GNSS Assistance: Predicted ephemeris updated");
     }
 
-    assistance_update_received = true;
+    if((unsigned) data->assistance < WALTER_MODEM_GNSS_ASSISTANCE_TYPE_COUNT) {
+      assistance_update_received[data->assistance] = true;
+    }
     break;
   }
 }
@@ -532,6 +542,25 @@ bool validateGNSSClock(WalterModemRsp* rsp)
   return false;
 }
 
+static bool requestGNSSAssistance(WMGNSSAssistanceType type)
+{
+  assistance_update_received[type] = false;
+  if(!modem.gnssUpdateAssistance(type)) {
+    Serial.println("Could not request GNSS assistance update");
+    return false;
+  }
+
+  const uint32_t start = millis();
+  while(!assistance_update_received[type]) {
+    if(millis() - start >= GNSS_ASSISTANCE_TIMEOUT_MS) {
+      Serial.println("Timed out waiting for GNSS assistance");
+      return false;
+    }
+    delay(200);
+  }
+  return true;
+}
+
 /**
  * @brief Update GNSS assistance data if required.
  *
@@ -568,29 +597,13 @@ bool updateGNSSAssistance(WalterModemRsp* rsp)
     return false;
   }
 
-  /* Update almanac data if needed */
-  assistance_update_received = false;
-  if(updateAlmanac && !modem.gnssUpdateAssistance(WALTER_MODEM_GNSS_ASSISTANCE_TYPE_ALMANAC)) {
-    Serial.println("Could not update almanac data");
+  if(updateAlmanac && !requestGNSSAssistance(WALTER_MODEM_GNSS_ASSISTANCE_TYPE_ALMANAC)) {
     return false;
   }
 
-  /* Wait for assistance update event */
-  while(updateAlmanac && !assistance_update_received) {
-    delay(200);
-  }
-
-  /* Update real-time ephemeris data if needed */
-  assistance_update_received = false;
   if(updateEphemeris &&
-     !modem.gnssUpdateAssistance(WALTER_MODEM_GNSS_ASSISTANCE_TYPE_REALTIME_EPHEMERIS)) {
-    Serial.println("Could not update real-time ephemeris data");
+     !requestGNSSAssistance(WALTER_MODEM_GNSS_ASSISTANCE_TYPE_REALTIME_EPHEMERIS)) {
     return false;
-  }
-
-  /* Wait for assistance update event */
-  while(updateEphemeris && !assistance_update_received) {
-    delay(200);
   }
 
   /* Recheck assistance data to ensure its valid */
@@ -611,8 +624,8 @@ bool updateGNSSAssistance(WalterModemRsp* rsp)
  *   3. Waits for each fix attempt to complete or time out.
  *   4. Checks the final fix confidence against MAX_GNSS_CONFIDENCE.
  *
- * @return True f a valid GNSS fix was obtained within the confidence threshold. False if assistance
- * update fails, a fix cannot be requested, a timeout occurs, or the final confidence is too low.
+ * @return True if a fix was obtained within the confidence threshold. Missing assistance
+ * does not prevent an unassisted fix.
  */
 bool attemptGNSSFix()
 {
@@ -630,7 +643,7 @@ bool attemptGNSSFix()
   }
 
   /* Disconnect from the network (Required for GNSS) */
-  if(lteConnected && !lteDisconnect()) {
+  if(!lteDisconnect()) {
     Serial.println("Error: Could not disconnect from the LTE network");
     return false;
   }
@@ -659,9 +672,16 @@ bool attemptGNSSFix()
 
     Serial.printf("Started GNSS fix (attempt %d/%d)\r\n", attempt + 1, maxAttempts);
 
-    /* For this example, we block here until the GNSS event handler sets the flag */
-    /* Feel free to build your application code asynchronously */
+    /* A lost event must not prevent the sensor upload. */
+    const uint32_t start = millis();
     while(!gnss_fix_received) {
+      if(millis() - start >= GNSS_FIX_TIMEOUT_MS) {
+        Serial.println("Timed out waiting for GNSS fix");
+        if(!modem.gnssPerformAction(WALTER_MODEM_GNSS_ACTION_CANCEL)) {
+          Serial.println("Could not cancel GNSS fix");
+        }
+        return false;
+      }
       Serial.print(".");
       delay(500);
     }
@@ -688,6 +708,14 @@ void setup_charger()
   ltc4015.start_charging();
   ltc4015.enable_mppt();
   ltc4015.enable_coulomb_counter();
+}
+
+static void sleepUntilNextSample()
+{
+  WalterFeels::prepareDeepSleep();
+  Serial.printf("Going to deep sleep for %u seconds\r\n", (unsigned) SLEEP_DURATION);
+  Serial.flush();
+  modem.sleep(SLEEP_DURATION);
 }
 
 void setup()
@@ -800,6 +828,7 @@ void setup()
     Serial.println("Successfully configured a new socket");
   } else {
     Serial.println("Error: Could not configure a new socket");
+    sleepUntilNextSample();
     return;
   }
 
@@ -808,6 +837,7 @@ void setup()
     Serial.println("Successfully set socket to insecure mode");
   } else {
     Serial.println("Error: Could not disable socket TLS");
+    sleepUntilNextSample();
     return;
   }
 
@@ -831,7 +861,7 @@ void setup()
   uint16_t chargeCurrent = ltc4015.get_charge_current() * 1000;
   uint16_t chargeCount = ltc4015.get_qcount();
 
-  attemptGNSSFix();
+  const bool haveFix = attemptGNSSFix();
 
   /* Get the RAT */
   uint8_t rat = -1;
@@ -848,8 +878,10 @@ void setup()
   }
 
   /* Get the latest cell information */
-  if(!modem.getCellInformation(WALTER_MODEM_SQNMONI_REPORTS_SERVING_CELL, &rsp)) {
+  if(!modem.getCellInformation(WALTER_MODEM_SQNMONI_REPORTS_SERVING_CELL, &rsp) ||
+     rsp.type != WALTER_MODEM_RSP_DATA_TYPE_CELL_INFO) {
     Serial.println("Error: Could not request cell information");
+    rsp.data.cellInformation = {};
   } else {
     Serial.printf("Connected on band %u using operator %s (%u%02u)", rsp.data.cellInformation.band,
                   rsp.data.cellInformation.netName, rsp.data.cellInformation.cc,
@@ -865,8 +897,8 @@ void setup()
   uint16_t rawPressure = pressure * 100;
   float batteryCharge = (float) chargeCount * 100 / 65535;
   uint16_t rawBatteryCharge = batteryCharge * 100;
-  float lat32 = (float) latestGnssFix.latitude;
-  float lon32 = (float) latestGnssFix.longitude;
+  float lat32 = haveFix ? (float) latestGnssFix.latitude : 0.0f;
+  float lon32 = haveFix ? (float) latestGnssFix.longitude : 0.0f;
 
   out_buf[6] = rawTemperature >> 8;
   out_buf[7] = rawTemperature & 0xFF;
@@ -892,7 +924,7 @@ void setup()
   out_buf[27] = chargeCurrent & 0xFF;
   out_buf[28] = rawBatteryCharge >> 8;
   out_buf[29] = rawBatteryCharge & 0xFF;
-  out_buf[30] = latestGnssFix.satCount;
+  out_buf[30] = haveFix ? latestGnssFix.satCount : 0;
   memcpy(out_buf + 31, &lat32, 4);
   memcpy(out_buf + 35, &lon32, 4);
   out_buf[39] = rsp.data.cellInformation.cc >> 8;
@@ -915,6 +947,7 @@ void setup()
     Serial.printf("Successfully dialed UDP server %s:%d\r\n", SERV_ADDR, SERV_PORT);
   } else {
     Serial.println("Error: Could not dial UDP server");
+    sleepUntilNextSample();
     return;
   }
 
@@ -936,11 +969,7 @@ void setup()
     return;
   }
 
-  WalterFeels::prepareDeepSleep();
-
-  Serial.println("I'm tired, I'm going to deep sleep now for 300 seconds");
-  Serial.flush();
-  modem.sleep(SLEEP_DURATION);
+  sleepUntilNextSample();
 }
 
 void loop()
