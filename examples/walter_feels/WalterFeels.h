@@ -120,15 +120,14 @@ private:
    */
   static void _init();
 
-  static bool _softStart(uint32_t start_duty, uint32_t target_duty, int max_fade_time_ms);
-
 public:
   /**
    * @brief Set the state of the 3.3V on the board.
    *
    * This function will switch on or off the 3.3V coming from Walter. The 3.3V
    * must be on to use the various peripherals and/or sensors on the Walter
-   * Feels board.
+   * Feels board. Enabling waits for the soft start to finish. Repeated
+   * requests leave an enabled supply running.
    *
    * @param on True to switch the 3.3V on, false for off.
    *
