@@ -679,15 +679,76 @@ bool attemptGNSSFix()
   return false;
 }
 
+// Force measurements only for this sample. Keep an existing force request intact.
+static bool readCharger(uint16_t& status, uint16_t& state, uint16_t& count, float& vin,
+                        float& iin, float& vsys, float& vbat, float& ibat)
+{
+  uint16_t config;
+  if(!ltc4015.try_read_word(LTC4015_REG_CONFIG_BITS, config)) {
+    return false;
+  }
+  // A failed cleanup must not look like a pre-existing force request on the next wake.
+  static RTC_DATA_ATTR bool restore = false;
+  if(!(config & force_meas_sys_on)) {
+    restore = true;
+    ltc4015.enable_force_telemetry();
+    delay(25); // Allow a fresh ADC scan even if the valid flag was retained.
+  }
+
+  bool ok = false;
+  const uint32_t start = millis();
+  while(millis() - start < 250) {
+    uint16_t valid;
+    if(!ltc4015.try_read_word(LTC4015_REG_MEAS_SYS_VALID, valid)) {
+      break;
+    }
+    if(!(valid & 1)) {
+      delay(5);
+      continue;
+    }
+    vin = ltc4015.get_input_voltage() * 1000;
+    iin = ltc4015.get_input_current() * 1000;
+    vsys = ltc4015.get_system_voltage() * 1000;
+    vbat = ltc4015.get_battery_voltage() * 1000;
+    ibat = ltc4015.get_charge_current() * 1000;
+    ok = ltc4015.try_read_word(LTC4015_REG_CHARGE_STATUS, status) &&
+         ltc4015.try_read_word(LTC4015_REG_CHARGER_STATE, state) &&
+         ltc4015.try_read_word(LTC4015_REG_QCOUNT, count) &&
+         ltc4015.try_read_word(LTC4015_REG_MEAS_SYS_VALID, valid) && (valid & 1) &&
+         ltc4015.try_read_word(LTC4015_REG_CONFIG_BITS, config) && (config & force_meas_sys_on);
+    break;
+  }
+
+  if(restore) {
+    ltc4015.disable_force_telemetry();
+    if(!ltc4015.try_read_word(LTC4015_REG_CONFIG_BITS, config) || (config & force_meas_sys_on)) {
+      ltc4015.disable_force_telemetry();
+      return false;
+    }
+    restore = false;
+  }
+  return ok && isfinite(vin) && vin >= 0 && vin <= UINT16_MAX && isfinite(vsys) && vsys >= 0 &&
+         vsys <= UINT16_MAX && isfinite(vbat) && vbat >= 0 && vbat <= UINT16_MAX &&
+         isfinite(iin) && iin >= INT16_MIN && iin <= INT16_MAX &&
+         isfinite(ibat) && ibat >= INT16_MIN && ibat <= INT16_MAX;
+}
+
 void setup_charger()
 {
   ltc4015.initialize(3, 4);
   ltc4015.suspend_charging();
-  ltc4015.enable_force_telemetry();
   delay(1000);
   ltc4015.start_charging();
   ltc4015.enable_mppt();
   ltc4015.enable_coulomb_counter();
+}
+
+static void sleepUntilNextSample()
+{
+  WalterFeels::prepareDeepSleep();
+  Serial.printf("Going to deep sleep for %u seconds\r\n", (unsigned) SLEEP_DURATION);
+  Serial.flush();
+  modem.sleep(SLEEP_DURATION);
 }
 
 void setup()
@@ -822,14 +883,18 @@ void setup()
   Serial.printf("Sensor data, temp: %.02fC, hum: %.02f%%, press: %.02fhPa, co2: %d\r\n", temp, hum,
                 pressure, co2ppm);
 
-  uint16_t chargeStatus = ltc4015.read_word(LTC4015_REG_CHARGE_STATUS);
-  uint16_t chargerState = ltc4015.read_word(LTC4015_REG_CHARGER_STATE);
-  uint16_t inputVoltage = ltc4015.get_input_voltage() * 1000;
-  uint16_t inputCurrent = ltc4015.get_input_current() * 1000;
-  uint16_t systemVoltage = ltc4015.get_system_voltage() * 1000;
-  uint16_t batteryVoltage = ltc4015.get_battery_voltage() * 1000;
-  uint16_t chargeCurrent = ltc4015.get_charge_current() * 1000;
-  uint16_t chargeCount = ltc4015.get_qcount();
+  uint16_t chargeStatus, chargerState, chargeCount;
+  float vin, iin, vsys, vbat, ibat;
+  if(!readCharger(chargeStatus, chargerState, chargeCount, vin, iin, vsys, vbat, ibat)) {
+    Serial.println("LTC4015 telemetry unavailable, skipping this sample");
+    sleepUntilNextSample();
+    return;
+  }
+  const uint16_t inputVoltage = (uint16_t) vin;
+  const uint16_t inputCurrent = (int16_t) iin;
+  const uint16_t systemVoltage = (uint16_t) vsys;
+  const uint16_t batteryVoltage = (uint16_t) vbat;
+  const uint16_t chargeCurrent = (int16_t) ibat;
 
   attemptGNSSFix();
 
@@ -936,11 +1001,7 @@ void setup()
     return;
   }
 
-  WalterFeels::prepareDeepSleep();
-
-  Serial.println("I'm tired, I'm going to deep sleep now for 300 seconds");
-  Serial.flush();
-  modem.sleep(SLEEP_DURATION);
+  sleepUntilNextSample();
 }
 
 void loop()

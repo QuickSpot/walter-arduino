@@ -326,6 +326,7 @@ public:
 
   static void get_battery_info();
 
+  // The measurement getters return NAN when a reading cannot be obtained.
   static float get_input_voltage();
 
   static float get_input_current();
@@ -337,19 +338,23 @@ public:
   static float get_charge_current();
   static float get_die_temp();
 
+  // Update word only after a successful two-byte read.
+  static bool try_read_word(uint8_t sub_address, uint16_t& word);
+
+  // Returns 0xFFFF on I2C failure. This can also be a valid register value.
   static unsigned short read_word(uint8_t sub_address);
 
 private:
-  static inline bat_chem _chemistry;
+  static inline bat_chem _chemistry = INVALID;
   static inline unsigned char _cell_count;
   static inline unsigned char _rsnsi;
   static inline unsigned char _rsnsb;
-  static inline unsigned char _vcharge;
   static inline unsigned char _icharge;
 
   static inline bool _is_programmable;
 
-  static void _write_word(unsigned char sub_address, unsigned short word);
+  static bool _write_word(uint8_t sub_address, uint16_t word);
+  static float _read_adc(uint8_t sub_address);
 
   static void _clr_bit(unsigned char sub_address, unsigned short new_word);
   static void _set_bit(unsigned char sub_address, unsigned short new_word);
